@@ -1,1 +1,1045 @@
+import json
+import os
+import re
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+from contextlib import closing
+from datetime import datetime, timezone
 
+
+# Один файл, без requirements.txt и .env.
+# Заполните перед запуском. Можно также передать через переменные окружения.
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8680736365:AAGH9QWkNshyIlD8giWHhm93xKR26p7sCiE")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change-this-password")
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+# Если список пустой, первый вошедший пользователь автоматически станет админом.
+ADMIN_TELEGRAM_IDS = []
+
+# Как часто слать автоотчет админам, если автоотчеты включены.
+AUTO_REPORT_INTERVAL_SECONDS = 60 * 60
+
+ROLE_OPERATOR = "operator"
+ROLE_SUPPLIER = "supplier"
+
+STATUS_AVAILABLE = "available"
+STATUS_ASSIGNED = "assigned"
+STATUS_DONE = "done"
+STATUS_FAILED = "failed"
+STATUS_CANCELLED = "cancelled"
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with closing(db()) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                public_id TEXT NOT NULL UNIQUE,
+                telegram_id INTEGER NOT NULL UNIQUE,
+                username TEXT,
+                role TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                is_blocked INTEGER NOT NULL DEFAULT 0,
+                password_check INTEGER NOT NULL DEFAULT 0,
+                state TEXT,
+                state_data TEXT,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS numbers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                supplier_user_id INTEGER NOT NULL,
+                masked_number TEXT NOT NULL,
+                volume INTEGER NOT NULL DEFAULT 1,
+                remaining INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                assigned_operator_user_id INTEGER,
+                assigned_at TEXT,
+                completed_at TEXT,
+                last_reason TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_user_id INTEGER,
+                number_id INTEGER,
+                event_type TEXT NOT NULL,
+                details TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        migrate_schema(conn)
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_reports_enabled', '1')")
+        conn.commit()
+
+
+def migrate_schema(conn):
+    user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "public_id" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN public_id TEXT")
+    if "username" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
+    if "password_check" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN password_check INTEGER NOT NULL DEFAULT 0")
+    if "state" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN state TEXT")
+    if "state_data" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN state_data TEXT")
+
+    number_cols = {row["name"] for row in conn.execute("PRAGMA table_info(numbers)").fetchall()}
+    if "assigned_operator_user_id" not in number_cols:
+        conn.execute("ALTER TABLE numbers ADD COLUMN assigned_operator_user_id INTEGER")
+    if "last_reason" not in number_cols:
+        conn.execute("ALTER TABLE numbers ADD COLUMN last_reason TEXT")
+    if "completed_at" not in number_cols:
+        conn.execute("ALTER TABLE numbers ADD COLUMN completed_at TEXT")
+    if "assigned_client_user_id" in number_cols:
+        conn.execute(
+            """
+            UPDATE numbers
+            SET assigned_operator_user_id = COALESCE(assigned_operator_user_id, assigned_client_user_id)
+            """
+        )
+    if "cancel_reason" in number_cols:
+        conn.execute("UPDATE numbers SET last_reason = COALESCE(last_reason, cancel_reason)")
+    if "fail_reason" in number_cols:
+        conn.execute("UPDATE numbers SET last_reason = COALESCE(last_reason, fail_reason)")
+    conn.execute("UPDATE users SET role = ? WHERE role IN ('client', 'admin')", (ROLE_SUPPLIER,))
+    conn.execute("UPDATE numbers SET status = ? WHERE status = 'confirmed'", (STATUS_ASSIGNED,))
+    for row in conn.execute("SELECT id FROM users WHERE public_id IS NULL OR public_id = ''").fetchall():
+        conn.execute("UPDATE users SET public_id = ? WHERE id = ?", (public_id(row["id"]), row["id"]))
+
+
+def api(method, data=None):
+    if BOT_TOKEN == "PASTE_BOT_TOKEN_HERE":
+        raise RuntimeError("Укажите BOT_TOKEN в начале bot.py или через переменную окружения BOT_TOKEN.")
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    body = urllib.parse.urlencode(data or {}).encode("utf-8")
+    with urllib.request.urlopen(url, body, timeout=60) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(result)
+    return result["result"]
+
+
+def send_message(chat_id, text, reply_markup=None):
+    data = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+    return api("sendMessage", data)
+
+
+def answer_callback(callback_id, text=None, alert=False):
+    data = {"callback_query_id": callback_id, "show_alert": "true" if alert else "false"}
+    if text:
+        data["text"] = text
+    return api("answerCallbackQuery", data)
+
+
+def role_title(role):
+    return {ROLE_OPERATOR: "оператор", ROLE_SUPPLIER: "поставщик"}.get(role, role)
+
+
+def public_id(user_id):
+    return f"U{user_id:06d}"
+
+
+def user_handle(user):
+    if not user:
+        return "-"
+    username = user["username"] if isinstance(user, sqlite3.Row) else user.get("username")
+    return f"@{username}" if username else "без @username"
+
+
+def normalize_russian_number(text):
+    digits = re.sub(r"\D", "", text or "")
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    if len(digits) == 11 and digits.startswith("7"):
+        return "+" + digits
+    return None
+
+
+def parse_russian_numbers(text):
+    numbers = []
+    bad = []
+    for line in (text or "").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        number = normalize_russian_number(raw)
+        if number:
+            numbers.append(number)
+        else:
+            bad.append(raw)
+    return numbers, bad
+
+
+def looks_like_code(text):
+    return bool(re.fullmatch(r"\d{4,10}", (text or "").strip()))
+
+
+def inline_keyboard(rows):
+    return {"inline_keyboard": [[{"text": text, "callback_data": data} for text, data in row] for row in rows]}
+
+
+def back_row():
+    return [("⬅️ Назад", "menu:home")]
+
+
+def main_menu_keyboard(user):
+    rows = []
+    if user["role"] == ROLE_SUPPLIER:
+        rows.append([("➕ Добавить номер", "menu:add_number")])
+        rows.append([("📦 Моя очередь", "menu:my_queue")])
+    elif user["role"] == ROLE_OPERATOR:
+        rows.append([("📲 Взять номер", "menu:take_number")])
+    if user["is_admin"]:
+        rows.append([("Админ-панель", "menu:admin")])
+    rows.append([("👤 Профиль", "menu:profile")])
+    return inline_keyboard(rows)
+
+
+def admin_keyboard():
+    return inline_keyboard([
+        [("📊 Статистика", "admin:stats"), ("👥 Операторы", "admin:operator_stats")],
+        [("📋 Автоотчеты", "admin:auto_report")],
+        [("🎧 Выдача оператора", "admin:grant_operator")],
+        [("♻️ Сброс очереди", "admin:reset_queue"), ("📣 Рассылка", "admin:broadcast")],
+        [("Блокировка", "admin:block"), ("Разблокировка", "admin:unblock")],
+        [("⬅️ Назад", "menu:home")],
+    ])
+
+
+def supplier_number_keyboard(number_id):
+    return inline_keyboard([
+        [("🔁 Повтор с причиной", f"supplier:repeat:{number_id}")],
+        [("Отменить с причиной", f"supplier:cancel:{number_id}")],
+        [("⬅️ Назад", "menu:home")],
+    ])
+
+
+def operator_active_keyboard(number_id):
+    return inline_keyboard([
+        [("🔁 Повтор сообщения", f"operator:repeat_message:{number_id}")],
+        [("✅ Встал", f"operator:done:{number_id}"), ("Не встал", f"operator:failed:{number_id}")],
+        [("⏭️ Скипнуть", f"operator:skip:{number_id}")],
+        [("⬅️ Назад", "menu:home")],
+    ])
+
+
+def get_setting(key, default=None):
+    with closing(db()) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    with closing(db()) as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
+        conn.commit()
+
+
+def get_user(telegram_id):
+    with closing(db()) as conn:
+        return conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
+
+
+def get_user_by_handle(value):
+    username = (value or "").strip()
+    if username.startswith("@"):
+        username = username[1:]
+    if not username:
+        return None
+    with closing(db()) as conn:
+        return conn.execute("SELECT * FROM users WHERE lower(username) = lower(?)", (username,)).fetchone()
+
+
+def admin_count():
+    with closing(db()) as conn:
+        return conn.execute("SELECT COUNT(*) count FROM users WHERE is_admin = 1").fetchone()["count"]
+
+
+def extract_username(tg_from):
+    return (tg_from or {}).get("username")
+
+
+def create_or_touch_user(telegram_id, username=None):
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE users SET username = COALESCE(?, username), last_seen_at = ? WHERE id = ?",
+                (username, now_iso(), row["id"]),
+            )
+            conn.commit()
+            return conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+
+        is_admin = 1 if (telegram_id in ADMIN_TELEGRAM_IDS or (not ADMIN_TELEGRAM_IDS and admin_count() == 0)) else 0
+        cur = conn.execute(
+            """
+            INSERT INTO users (public_id, telegram_id, username, role, is_admin, created_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("pending", telegram_id, username, ROLE_SUPPLIER, is_admin, now_iso(), now_iso()),
+        )
+        user_id = cur.lastrowid
+        conn.execute("UPDATE users SET public_id = ? WHERE id = ?", (public_id(user_id), user_id))
+        conn.commit()
+        return conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+
+
+def set_user_role(user_id, role):
+    with closing(db()) as conn:
+        conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+        conn.commit()
+        return conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+
+
+def set_admin(telegram_id, username=None):
+    user = create_or_touch_user(telegram_id, username)
+    with closing(db()) as conn:
+        conn.execute("UPDATE users SET is_admin = 1, password_check = 1 WHERE id = ?", (user["id"],))
+        conn.commit()
+        return conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+
+
+def set_state(user_id, state, data=None):
+    with closing(db()) as conn:
+        conn.execute(
+            "UPDATE users SET state = ?, state_data = ? WHERE id = ?",
+            (state, json.dumps(data or {}, ensure_ascii=False), user_id),
+        )
+        conn.commit()
+
+
+def clear_state(user_id):
+    set_state(user_id, None, {})
+
+
+def state_data(user):
+    try:
+        return json.loads(user["state_data"] or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+def mark_password_ok(user_id):
+    with closing(db()) as conn:
+        conn.execute("UPDATE users SET password_check = 1 WHERE id = ?", (user_id,))
+        conn.commit()
+
+
+def log_event(actor_user_id, event_type, number_id=None, details=None):
+    with closing(db()) as conn:
+        conn.execute(
+            "INSERT INTO logs (actor_user_id, number_id, event_type, details, created_at) VALUES (?, ?, ?, ?, ?)",
+            (actor_user_id, number_id, event_type, details, now_iso()),
+        )
+        conn.commit()
+
+
+def show_home(chat_id, user):
+    text = f"✨ Главное меню\n👤 {user_handle(user)}\n🎚️ Роль: {role_title(user['role'])}"
+    send_message(chat_id, text, main_menu_keyboard(user))
+
+
+def build_global_stats():
+    with closing(db()) as conn:
+        users_total = conn.execute("SELECT COUNT(*) count FROM users").fetchone()["count"]
+        suppliers = conn.execute("SELECT COUNT(*) count FROM users WHERE role = ?", (ROLE_SUPPLIER,)).fetchone()["count"]
+        operators = conn.execute("SELECT COUNT(*) count FROM users WHERE role = ?", (ROLE_OPERATOR,)).fetchone()["count"]
+        blocked = conn.execute("SELECT COUNT(*) count FROM users WHERE is_blocked = 1").fetchone()["count"]
+        total = conn.execute("SELECT COUNT(*) count FROM numbers").fetchone()["count"]
+        issued = conn.execute("SELECT COUNT(*) count FROM logs WHERE event_type = 'number_taken'").fetchone()["count"]
+        done = conn.execute("SELECT COUNT(*) count FROM logs WHERE event_type = 'number_done'").fetchone()["count"]
+        failed = conn.execute("SELECT COUNT(*) count FROM logs WHERE event_type = 'number_failed'").fetchone()["count"]
+        messages = conn.execute("SELECT COUNT(*) count FROM logs WHERE event_type = 'supplier_message_sent'").fetchone()["count"]
+        repeat_messages = conn.execute("SELECT COUNT(*) count FROM logs WHERE event_type = 'repeat_message_requested'").fetchone()["count"]
+
+    lines = [
+        "📊 Статистика",
+        f"👥 Пользователи: {users_total}",
+        f"📦 Поставщики: {suppliers}",
+        f"🎧 Операторы: {operators}",
+        f"Заблокированы: {blocked}",
+        "",
+        f"📱 Общее кол-во номеров: {total}",
+        f"📤 Выдано операторам: {issued}",
+        f"✅ Встали: {done}",
+        f"Не встали: {failed}",
+        f"📩 Сообщений: {messages}",
+        f"🔁 Повторов сообщений: {repeat_messages}",
+    ]
+    return "\n".join(lines)
+
+
+def build_recent_numbers():
+    with closing(db()) as conn:
+        recent = conn.execute(
+            """
+            SELECT n.id, n.masked_number, n.status,
+                   su.username supplier_username, op.username operator_username
+            FROM numbers n
+            JOIN users su ON su.id = n.supplier_user_id
+            LEFT JOIN users op ON op.id = n.assigned_operator_user_id
+            ORDER BY n.id DESC
+            LIMIT 15
+            """
+        ).fetchall()
+    lines = ["🧾 Последние номера:"]
+    if not recent:
+        lines.append("пока пусто")
+        return "\n".join(lines)
+    for row in recent:
+        supplier = f"@{row['supplier_username']}" if row["supplier_username"] else "без @username"
+        operator = f"@{row['operator_username']}" if row["operator_username"] else "-"
+        if row["status"] == STATUS_DONE:
+            result = "встал"
+        elif row["status"] == STATUS_FAILED:
+            result = "не встал"
+        else:
+            result = "в работе"
+        lines.append(
+            f"{row['masked_number']} | юзер {supplier} | взял {operator} | {result}"
+        )
+    return "\n".join(lines)
+
+
+def build_auto_report():
+    return build_recent_numbers()
+
+
+def build_operator_stats():
+    with closing(db()) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                u.username,
+                SUM(CASE WHEN l.event_type = 'number_taken' THEN 1 ELSE 0 END) taken,
+                SUM(CASE WHEN l.event_type = 'number_done' THEN 1 ELSE 0 END) done,
+                SUM(CASE WHEN l.event_type = 'number_failed' THEN 1 ELSE 0 END) failed,
+                SUM(CASE WHEN l.event_type = 'number_skipped' THEN 1 ELSE 0 END) skipped,
+                SUM(CASE WHEN l.event_type = 'operator_repeat_requested' THEN 1 ELSE 0 END) repeats,
+                SUM(CASE WHEN l.event_type = 'repeat_message_requested' THEN 1 ELSE 0 END) repeat_messages
+            FROM users u
+            LEFT JOIN logs l ON l.actor_user_id = u.id
+            WHERE u.role = ?
+            GROUP BY u.id
+            ORDER BY taken DESC, done DESC
+            LIMIT 30
+            """,
+            (ROLE_OPERATOR,),
+        ).fetchall()
+    lines = ["👥 Статистика операторов"]
+    if not rows:
+        lines.append("Операторов пока нет.")
+        return "\n".join(lines)
+    for row in rows:
+        taken = row["taken"] or 0
+        done = row["done"] or 0
+        handle = f"@{row['username']}" if row["username"] else "без @username"
+        lines.append(
+            f"{handle}: взял {taken}, встали {done}, не встали {row['failed'] or 0}, скипы {row['skipped'] or 0}, повторы {row['repeats'] or 0}, повторы сообщений {row['repeat_messages'] or 0}"
+        )
+    return "\n".join(lines)
+
+
+def handle_start(chat_id, telegram_id, username=None):
+    user = create_or_touch_user(telegram_id, username)
+    if user["is_blocked"]:
+        send_message(chat_id, "Доступ заблокирован.")
+        return
+    if user["password_check"]:
+        clear_state(user["id"])
+        show_home(chat_id, user)
+        return
+    set_state(user["id"], "login_password")
+    send_message(chat_id, "🔐 Введите пароль доступа.")
+
+
+def handle_text(message):
+    chat_id = message["chat"]["id"]
+    tg_from = message["from"]
+    telegram_id = tg_from["id"]
+    username = extract_username(tg_from)
+    text = (message.get("text") or "").strip()
+
+    if text == "/start":
+        handle_start(chat_id, telegram_id, username)
+        return
+
+    if text.startswith("/admin"):
+        parts = text.split(maxsplit=1)
+        if len(parts) == 2 and parts[1] == ADMIN_PASSWORD:
+            user = set_admin(telegram_id, username)
+            clear_state(user["id"])
+            send_message(chat_id, "Админ-доступ включен.", main_menu_keyboard(user))
+        else:
+            send_message(chat_id, "Команда: /admin пароль")
+        return
+
+    user = create_or_touch_user(telegram_id, username)
+    if user["is_blocked"]:
+        send_message(chat_id, "Доступ заблокирован.")
+        return
+
+    if user["state"] == "login_password":
+        if text != ADMIN_PASSWORD:
+            send_message(chat_id, "Пароль неверный.")
+            return
+        mark_password_ok(user["id"])
+        clear_state(user["id"])
+        show_home(chat_id, get_user(telegram_id))
+        return
+
+    if not user["password_check"]:
+        send_message(chat_id, "🔐 Сначала войдите по паролю через /start.")
+        return
+
+    if user["state"] == "add_number":
+        numbers, bad = parse_russian_numbers(text)
+        if not numbers:
+            send_message(chat_id, "Отправьте российские номера, каждый с новой строки. Формат: +79991234567 или 89991234567.")
+            return
+        with closing(db()) as conn:
+            for number in numbers:
+                conn.execute(
+                    """
+                    INSERT INTO numbers (supplier_user_id, masked_number, volume, remaining, status, created_at)
+                    VALUES (?, ?, 1, 1, ?, ?)
+                    """,
+                    (user["id"], number, STATUS_AVAILABLE, now_iso()),
+                )
+            conn.commit()
+        clear_state(user["id"])
+        log_event(user["id"], "numbers_added", details=f"count={len(numbers)}")
+        extra = f"\nНе добавлены: {', '.join(bad)}" if bad else ""
+        send_message(chat_id, f"✅ Добавлено номеров: {len(numbers)}.{extra}", main_menu_keyboard(user))
+        return
+
+    if user["state"] == "supplier_message":
+        save_supplier_message(chat_id, user, text)
+        return
+
+    if user["state"] in {"cancel_reason", "supplier_repeat_reason", "operator_repeat_reason", "fail_reason"}:
+        save_reason(chat_id, user, text)
+        return
+
+    if user["state"] in {"grant_operator", "block_user", "unblock_user"}:
+        handle_admin_text_state(chat_id, user, text)
+        return
+
+    if user["state"] == "broadcast":
+        handle_broadcast_text(chat_id, user, text)
+        return
+
+    if looks_like_code(text):
+        send_message(
+            chat_id,
+            "Код не принимается текстом в боте. Используйте кнопки статуса.",
+            main_menu_keyboard(user),
+        )
+        return
+
+    send_message(chat_id, "👇 Используйте inline-кнопки ниже.", main_menu_keyboard(user))
+
+
+def save_reason(chat_id, user, text):
+    data = state_data(user)
+    number_id = data.get("number_id")
+    reason = text[:500]
+    state = user["state"]
+
+    if state == "cancel_reason":
+        status = STATUS_CANCELLED
+        event = "number_cancelled"
+        message = f"Заявка #{number_id} отменена."
+    elif state == "fail_reason":
+        status = STATUS_FAILED
+        event = "number_failed"
+        message = f"Заявка #{number_id}: отказ сохранен."
+    elif state == "supplier_repeat_reason":
+        status = None
+        event = "supplier_repeat_requested"
+        message = f"🔁 Повтор по заявке #{number_id} сохранен."
+    else:
+        status = None
+        event = "operator_repeat_requested"
+        message = f"🔁 Запрос повтора по заявке #{number_id} сохранен."
+
+    with closing(db()) as conn:
+        if status:
+            conn.execute(
+                "UPDATE numbers SET status = ?, last_reason = ?, completed_at = ? WHERE id = ?",
+                (status, reason, now_iso(), number_id),
+            )
+        else:
+            conn.execute("UPDATE numbers SET last_reason = ? WHERE id = ?", (reason, number_id))
+        row = conn.execute("SELECT supplier_user_id, assigned_operator_user_id FROM numbers WHERE id = ?", (number_id,)).fetchone()
+        supplier = conn.execute("SELECT telegram_id FROM users WHERE id = ?", (row["supplier_user_id"],)).fetchone() if row else None
+        operator = conn.execute("SELECT telegram_id FROM users WHERE id = ?", (row["assigned_operator_user_id"],)).fetchone() if row and row["assigned_operator_user_id"] else None
+        conn.commit()
+
+    clear_state(user["id"])
+    log_event(user["id"], event, number_id, reason)
+    send_message(chat_id, f"{message}\nПричина: {reason}", main_menu_keyboard(user))
+    if state == "operator_repeat_reason" and supplier:
+        send_message(supplier["telegram_id"], f"🔁 По заявке #{number_id} оператор запросил повтор.\nПричина: {reason}", supplier_number_keyboard(number_id))
+    if state == "supplier_repeat_reason" and operator:
+        send_message(operator["telegram_id"], f"🔁 По заявке #{number_id} поставщик запросил повтор.\nПричина: {reason}", operator_active_keyboard(number_id))
+    if state == "fail_reason" and supplier:
+        send_message(supplier["telegram_id"], f"По заявке #{number_id}: отказ.\nПричина: {reason}")
+
+
+def save_supplier_message(chat_id, user, text):
+    data = state_data(user)
+    number_id = data.get("number_id")
+    message = text.strip()
+    if looks_like_code(message):
+        send_message(chat_id, "Сообщение похоже на одноразовый код. Такой код нельзя отправлять через бота.")
+        return
+    if not message:
+        send_message(chat_id, "Введите непустое сообщение для оператора.")
+        return
+
+    with closing(db()) as conn:
+        row = conn.execute(
+            "SELECT supplier_user_id, assigned_operator_user_id FROM numbers WHERE id = ?",
+            (number_id,),
+        ).fetchone()
+        if not row or row["supplier_user_id"] != user["id"] or not row["assigned_operator_user_id"]:
+            clear_state(user["id"])
+            send_message(chat_id, "Заявка не найдена или уже не активна.", main_menu_keyboard(user))
+            return
+        operator = conn.execute("SELECT telegram_id FROM users WHERE id = ?", (row["assigned_operator_user_id"],)).fetchone()
+
+    clear_state(user["id"])
+    log_event(user["id"], "supplier_message_sent", number_id, "sent")
+    send_message(chat_id, f"Сообщение по заявке #{number_id} отправлено оператору.", main_menu_keyboard(user))
+    if operator:
+        send_message(
+            operator["telegram_id"],
+            f"Сообщение по заявке #{number_id}:\n{message}",
+            operator_active_keyboard(number_id),
+        )
+
+
+def handle_admin_text_state(chat_id, admin, text):
+    if not admin["is_admin"]:
+        send_message(chat_id, "Нет доступа.")
+        return
+    target = get_user_by_handle(text)
+    if not target:
+        clear_state(admin["id"])
+        send_message(chat_id, "Пользователь не найден. Укажите @username.", admin_keyboard())
+        return
+
+    if admin["state"] == "grant_operator":
+        set_user_role(target["id"], ROLE_OPERATOR)
+        action_text = f"🎧 Пользователю {user_handle(target)} выдана роль оператора."
+    elif admin["state"] == "block_user":
+        with closing(db()) as conn:
+            conn.execute("UPDATE users SET is_blocked = 1 WHERE id = ?", (target["id"],))
+            conn.commit()
+        action_text = f"Пользователь {user_handle(target)} заблокирован."
+    else:
+        with closing(db()) as conn:
+            conn.execute("UPDATE users SET is_blocked = 0 WHERE id = ?", (target["id"],))
+            conn.commit()
+        action_text = f"✅ Пользователь {user_handle(target)} разблокирован."
+
+    log_event(admin["id"], admin["state"], details=user_handle(target))
+    clear_state(admin["id"])
+    send_message(chat_id, action_text, admin_keyboard())
+
+
+def handle_broadcast_text(chat_id, admin, text):
+    if not admin["is_admin"]:
+        send_message(chat_id, "Нет доступа.")
+        return
+    sent = 0
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT telegram_id FROM users WHERE is_blocked = 0 AND password_check = 1").fetchall()
+    for row in rows:
+        try:
+            send_message(row["telegram_id"], text)
+            sent += 1
+        except Exception:
+            pass
+    clear_state(admin["id"])
+    log_event(admin["id"], "broadcast", details=f"sent={sent}")
+    send_message(chat_id, f"📣 Рассылка отправлена: {sent}.", admin_keyboard())
+
+
+def handle_callback(callback):
+    callback_id = callback["id"]
+    chat_id = callback["message"]["chat"]["id"]
+    tg_from = callback["from"]
+    telegram_id = tg_from["id"]
+    data = callback["data"]
+    user = create_or_touch_user(telegram_id, extract_username(tg_from))
+    if user["is_blocked"] or not user["password_check"]:
+        answer_callback(callback_id, "Сначала войдите по паролю.", True)
+        return
+
+    if data.startswith("menu:"):
+        handle_menu_callback(callback_id, chat_id, user, data)
+        return
+    if data.startswith("supplier:"):
+        handle_supplier_callback(callback_id, chat_id, user, data)
+        return
+    if data.startswith("operator:"):
+        handle_operator_callback(callback_id, chat_id, user, data)
+        return
+    if data.startswith("admin:"):
+        handle_admin_callback(callback_id, chat_id, user, data)
+        return
+    answer_callback(callback_id)
+
+
+def handle_menu_callback(callback_id, chat_id, user, data):
+    action = data.split(":", 1)[1]
+    if action == "home":
+        show_home(chat_id, user)
+    elif action == "profile":
+        show_profile(chat_id, user)
+    elif action == "add_number":
+        add_number_start(chat_id, user)
+    elif action == "my_numbers":
+        show_my_numbers(chat_id, user)
+    elif action == "my_queue":
+        show_my_queue(chat_id, user)
+    elif action == "take_number":
+        take_number(chat_id, user)
+    elif action == "admin":
+        if user["is_admin"]:
+            send_message(chat_id, "Админ-панель", admin_keyboard())
+        else:
+            send_message(chat_id, "Нет доступа.", main_menu_keyboard(user))
+    answer_callback(callback_id)
+
+
+def show_profile(chat_id, user):
+    with closing(db()) as conn:
+        added = conn.execute("SELECT COUNT(*) count FROM numbers WHERE supplier_user_id = ?", (user["id"],)).fetchone()["count"]
+        taken = conn.execute("SELECT COUNT(*) count FROM logs WHERE actor_user_id = ? AND event_type = 'number_taken'", (user["id"],)).fetchone()["count"]
+        done = conn.execute("SELECT COUNT(*) count FROM logs WHERE actor_user_id = ? AND event_type = 'number_done'", (user["id"],)).fetchone()["count"]
+        failed = conn.execute("SELECT COUNT(*) count FROM logs WHERE actor_user_id = ? AND event_type = 'number_failed'", (user["id"],)).fetchone()["count"]
+    lines = [
+        "👤 Профиль",
+        f"Username: {user_handle(user)}",
+        f"Роль: {role_title(user['role'])}",
+    ]
+    if user["role"] == ROLE_SUPPLIER:
+        lines.append(f"Добавлено номеров: {added}")
+    if user["role"] == ROLE_OPERATOR:
+        lines.extend([
+            f"Взято номеров: {taken}",
+            f"Встали: {done}",
+            f"Не встали: {failed}",
+        ])
+    text = "\n".join(lines)
+    send_message(chat_id, text, inline_keyboard([back_row()]))
+
+
+def add_number_start(chat_id, user):
+    if user["role"] != ROLE_SUPPLIER:
+        send_message(chat_id, "Добавлять номера может только поставщик.", main_menu_keyboard(user))
+        return
+    set_state(user["id"], "add_number")
+    send_message(chat_id, "➕ Отправьте российские номера списком, каждый с новой строки.\nПример:\n+79991234567\n89997654321")
+
+
+def show_my_numbers(chat_id, user):
+    if user["role"] != ROLE_SUPPLIER:
+        send_message(chat_id, "Раздел доступен поставщикам.", main_menu_keyboard(user))
+        return
+    with closing(db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM numbers WHERE supplier_user_id = ? ORDER BY id DESC LIMIT 10",
+            (user["id"],),
+        ).fetchall()
+    if not rows:
+        send_message(chat_id, "Пока номеров нет.", inline_keyboard([back_row()]))
+        return
+    send_message(chat_id, "📱 Последние ваши номера:", inline_keyboard([back_row()]))
+    for row in rows:
+        send_message(
+            chat_id,
+            f"#{row['id']} {row['masked_number']}\nСтатус: {row['status']}\nОсталось: {row['remaining']} из {row['volume']}\nПричина: {row['last_reason'] or '-'}",
+            supplier_number_keyboard(row["id"]),
+        )
+
+
+def show_my_queue(chat_id, user):
+    if user["role"] == ROLE_SUPPLIER:
+        with closing(db()) as conn:
+            rows = conn.execute(
+                """
+                SELECT n.*, op.username operator_username
+                FROM numbers n
+                LEFT JOIN users op ON op.id = n.assigned_operator_user_id
+                WHERE n.supplier_user_id = ? AND n.status IN (?, ?)
+                ORDER BY n.created_at ASC
+                LIMIT 15
+                """,
+                (user["id"], STATUS_AVAILABLE, STATUS_ASSIGNED),
+            ).fetchall()
+        if not rows:
+            send_message(chat_id, "В вашей очереди нет активных номеров.", inline_keyboard([back_row()]))
+            return
+        text = ["📦 Моя очередь:"]
+        for row in rows:
+            operator = f"@{row['operator_username']}" if row["operator_username"] else "-"
+            text.append(f"#{row['id']} {row['masked_number']} | {row['status']} | взял {operator}")
+        send_message(chat_id, "\n".join(text), inline_keyboard([back_row()]))
+        return
+
+    if user["role"] == ROLE_OPERATOR:
+        show_active_number(chat_id, user)
+        return
+
+    send_message(chat_id, "Очередь доступна поставщикам и операторам.", main_menu_keyboard(user))
+
+
+def take_number(chat_id, user):
+    if user["role"] != ROLE_OPERATOR:
+        send_message(chat_id, "Брать номера может только оператор.", main_menu_keyboard(user))
+        return
+    with closing(db()) as conn:
+        active = conn.execute(
+            """
+            SELECT * FROM numbers
+            WHERE assigned_operator_user_id = ? AND status = ?
+            ORDER BY assigned_at DESC LIMIT 1
+            """,
+            (user["id"], STATUS_ASSIGNED),
+        ).fetchone()
+        if active:
+            send_message(chat_id, "У вас уже есть активная заявка.", operator_active_keyboard(active["id"]))
+            return
+        row = conn.execute(
+            """
+            SELECT * FROM numbers
+            WHERE status = ? AND remaining > 0
+            ORDER BY created_at ASC LIMIT 1
+            """,
+            (STATUS_AVAILABLE,),
+        ).fetchone()
+        if not row:
+            send_message(chat_id, "Сейчас свободных номеров нет.", main_menu_keyboard(user))
+            return
+        conn.execute(
+            "UPDATE numbers SET status = ?, assigned_operator_user_id = ?, assigned_at = ? WHERE id = ?",
+            (STATUS_ASSIGNED, user["id"], now_iso(), row["id"]),
+        )
+        supplier = conn.execute("SELECT id, telegram_id FROM users WHERE id = ?", (row["supplier_user_id"],)).fetchone()
+        conn.commit()
+
+    log_event(user["id"], "number_taken", row["id"])
+    send_message(chat_id, f"📲 Заявка #{row['id']} взята.\nНомер: {row['masked_number']}\nОжидайте сообщение от поставщика.", operator_active_keyboard(row["id"]))
+    if supplier:
+        set_state(supplier["id"], "supplier_message", {"number_id": row["id"]})
+        send_message(
+            supplier["telegram_id"],
+            f"📩 Ваш номер #{row['id']} взяли.\nВведите сообщение для оператора. Не отправляйте одноразовые коды через бота.",
+            supplier_number_keyboard(row["id"]),
+        )
+
+
+def show_active_number(chat_id, user):
+    with closing(db()) as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM numbers
+            WHERE assigned_operator_user_id = ? AND status = ?
+            ORDER BY assigned_at DESC LIMIT 1
+            """,
+            (user["id"], STATUS_ASSIGNED),
+        ).fetchone()
+    if not row:
+        send_message(chat_id, "Активной заявки нет.", main_menu_keyboard(user))
+        return
+    send_message(chat_id, f"📦 Активная заявка #{row['id']}\nНомер: {row['masked_number']}\nСтатус: {row['status']}", operator_active_keyboard(row["id"]))
+
+
+def handle_supplier_callback(callback_id, chat_id, user, data):
+    if user["role"] != ROLE_SUPPLIER:
+        answer_callback(callback_id, "Нет доступа.", True)
+        return
+    _, action, raw_id = data.split(":")
+    number_id = int(raw_id)
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM numbers WHERE id = ?", (number_id,)).fetchone()
+        if not row or row["supplier_user_id"] != user["id"]:
+            answer_callback(callback_id, "Нет доступа к заявке.", True)
+            return
+        if action == "repeat":
+            set_state(user["id"], "supplier_repeat_reason", {"number_id": number_id})
+            send_message(chat_id, "🔁 Укажите причину повтора.")
+        elif action == "cancel":
+            set_state(user["id"], "cancel_reason", {"number_id": number_id})
+            send_message(chat_id, "Укажите причину отмены.")
+    answer_callback(callback_id)
+
+
+def handle_operator_callback(callback_id, chat_id, user, data):
+    if user["role"] != ROLE_OPERATOR:
+        answer_callback(callback_id, "Нет доступа.", True)
+        return
+    _, action, raw_id = data.split(":")
+    number_id = int(raw_id)
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM numbers WHERE id = ?", (number_id,)).fetchone()
+        if not row or row["assigned_operator_user_id"] != user["id"]:
+            answer_callback(callback_id, "Нет доступа к заявке.", True)
+            return
+        supplier = conn.execute("SELECT id, telegram_id FROM users WHERE id = ?", (row["supplier_user_id"],)).fetchone()
+        if action == "done":
+            conn.execute(
+                """
+                UPDATE numbers
+                SET status = ?, remaining = 0, completed_at = ?
+                WHERE id = ?
+                """,
+                (STATUS_DONE, now_iso(), number_id),
+            )
+            conn.commit()
+            log_event(user["id"], "number_done", number_id)
+            send_message(chat_id, f"✅ Заявка #{number_id}: успех сохранен.", main_menu_keyboard(user))
+            if supplier:
+                send_message(supplier["telegram_id"], f"✅ По заявке #{number_id}: успех.")
+        elif action == "repeat_message":
+            conn.commit()
+            log_event(user["id"], "repeat_message_requested", number_id)
+            send_message(chat_id, f"🔁 По заявке #{number_id} запрошен повтор сообщения.", operator_active_keyboard(number_id))
+            if supplier:
+                set_state(supplier["id"], "supplier_message", {"number_id": number_id})
+                send_message(
+                    supplier["telegram_id"],
+                    f"🔁 Оператор запросил повтор сообщения по заявке #{number_id}.\nВведите новое сообщение. Не отправляйте одноразовые коды через бота.",
+                    supplier_number_keyboard(number_id),
+                )
+        elif action == "repeat":
+            set_state(user["id"], "operator_repeat_reason", {"number_id": number_id})
+            send_message(chat_id, "🔁 Укажите причину повтора: неверный формат, не пришел код или другая причина.")
+        elif action == "skip":
+            conn.execute(
+                "UPDATE numbers SET status = ?, assigned_operator_user_id = NULL, assigned_at = NULL WHERE id = ?",
+                (STATUS_AVAILABLE, number_id),
+            )
+            conn.commit()
+            log_event(user["id"], "number_skipped", number_id)
+            send_message(chat_id, f"⏭️ Заявка #{number_id} возвращена в очередь.", main_menu_keyboard(user))
+        elif action == "failed":
+            set_state(user["id"], "fail_reason", {"number_id": number_id})
+            send_message(chat_id, "Укажите причину, почему не встал.")
+    answer_callback(callback_id)
+
+
+def handle_admin_callback(callback_id, chat_id, user, data):
+    if not user["is_admin"]:
+        answer_callback(callback_id, "Нет доступа.", True)
+        return
+    action = data.split(":")[1]
+    if action == "stats":
+        send_message(chat_id, build_global_stats(), admin_keyboard())
+    elif action == "operator_stats":
+        send_message(chat_id, build_operator_stats(), admin_keyboard())
+    elif action == "auto_report":
+        send_message(chat_id, build_auto_report(), admin_keyboard())
+    elif action == "grant_operator":
+        set_state(user["id"], "grant_operator")
+        send_message(chat_id, "🎧 Введите @username пользователя, которому выдать роль оператора.")
+    elif action == "reset_queue":
+        with closing(db()) as conn:
+            conn.execute(
+                """
+                UPDATE numbers
+                SET status = ?, assigned_operator_user_id = NULL, assigned_at = NULL
+                WHERE status = ?
+                """,
+                (STATUS_AVAILABLE, STATUS_ASSIGNED),
+            )
+            conn.commit()
+        log_event(user["id"], "queue_reset")
+        send_message(chat_id, "♻️ Очередь сброшена: активные заявки возвращены в доступные.", admin_keyboard())
+    elif action == "broadcast":
+        set_state(user["id"], "broadcast")
+        send_message(chat_id, "📣 Введите текст рассылки.")
+    elif action == "block":
+        set_state(user["id"], "block_user")
+        send_message(chat_id, "Введите @username пользователя для блокировки.")
+    elif action == "unblock":
+        set_state(user["id"], "unblock_user")
+        send_message(chat_id, "✅ Введите @username пользователя для разблокировки.")
+    answer_callback(callback_id)
+
+
+def send_auto_reports_if_needed(state):
+    if get_setting("auto_reports_enabled", "1") != "1":
+        return
+    now = time.time()
+    if now - state["last_auto_report_at"] < AUTO_REPORT_INTERVAL_SECONDS:
+        return
+    state["last_auto_report_at"] = now
+    report = "⏱️ Автоотчет\n\n" + build_auto_report()
+    with closing(db()) as conn:
+        admins = conn.execute("SELECT telegram_id FROM users WHERE is_admin = 1 AND is_blocked = 0").fetchall()
+    for admin in admins:
+        try:
+            send_message(admin["telegram_id"], report, admin_keyboard())
+        except Exception:
+            pass
+
+
+def poll():
+    init_db()
+    offset = 0
+    runtime_state = {"last_auto_report_at": time.time()}
+    print("Bot started.")
+    while True:
+        try:
+            updates = api("getUpdates", {"offset": offset, "timeout": 50})
+            for update in updates:
+                offset = update["update_id"] + 1
+                if "message" in update and "text" in update["message"]:
+                    handle_text(update["message"])
+                elif "callback_query" in update:
+                    handle_callback(update["callback_query"])
+            send_auto_reports_if_needed(runtime_state)
+        except KeyboardInterrupt:
+            print("Bot stopped.")
+            break
+        except Exception as exc:
+            print(f"Error: {exc}")
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    poll()
